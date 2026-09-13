@@ -1,0 +1,6 @@
+!. Write a detailed report in LaTeX on how to setup and configure Postgres on my VPS server to be safely and securely available to authorized users anywhere on the internet, except from Russia, or China, or maybe only from the United States.
+
+My intent is to be able to access the database from any of my Mac or IOS devices, or my friends Mac or IOS devices.  Having multiple sources of the database causes inconsistencies.  Also detail how I can keep the database backed up.
+
+
+

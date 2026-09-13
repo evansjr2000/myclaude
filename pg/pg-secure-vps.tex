@@ -1,0 +1,818 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---------------------------------------------------------------------------
+% Secure, Internet-Reachable PostgreSQL on a VPS
+% A practical setup-and-operations report.
+% Build:  pdflatex pg-secure-vps.tex   (run twice for the ToC)
+% ---------------------------------------------------------------------------
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{listings}
+
+% --- Colours ---------------------------------------------------------------
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codeframe}{RGB}{210,210,210}
+\definecolor{kw}{RGB}{0,90,160}
+\definecolor{cmt}{RGB}{100,120,100}
+\definecolor{str}{RGB}{160,60,60}
+\definecolor{warnbg}{RGB}{255,248,230}
+\definecolor{warnframe}{RGB}{210,170,60}
+\definecolor{whybg}{RGB}{235,245,238}
+\definecolor{whyframe}{RGB}{90,150,110}
+
+% --- Listings --------------------------------------------------------------
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  keywordstyle=\color{kw}\bfseries,
+  commentstyle=\color{cmt}\itshape,
+  stringstyle=\color{str},
+  numberstyle=\tiny\color{gray},
+  xleftmargin=1em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\lstdefinestyle{bash}{language=bash}
+\lstdefinestyle{plain}{}
+
+% A lightweight "callout / warning" box built from a listing-free minipage.
+\newcommand{\note}[2]{%
+  \par\vspace{0.6em}\noindent
+  \fcolorbox{warnframe}{warnbg}{%
+    \begin{minipage}{0.95\linewidth}
+      \vspace{0.3em}\textbf{#1.}\ #2\vspace{0.3em}
+    \end{minipage}}%
+  \par\vspace{0.6em}}
+
+% A green "Why?" box explaining the rationale behind a recommendation.
+\newcommand{\why}[1]{%
+  \par\vspace{0.6em}\noindent
+  \fcolorbox{whyframe}{whybg}{%
+    \begin{minipage}{0.95\linewidth}
+      \vspace{0.3em}\textbf{Why?}\ #1\vspace{0.3em}
+    \end{minipage}}%
+  \par\vspace{0.6em}}
+
+% --- Headers ---------------------------------------------------------------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Secure PostgreSQL on a VPS}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\titleformat{\section}{\Large\bfseries\color{kw}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+
+% --- Title -----------------------------------------------------------------
+\title{\bfseries Exposing PostgreSQL Safely on a VPS\\[0.3em]
+  \large A Single-Source Database for Your Mac and iOS Devices,\\
+  with Geographic Access Control and Reliable Backups}
+\author{Prepared for a personal / small-group deployment}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent
+This report explains how to run a single, authoritative PostgreSQL database on
+an Internet-facing Virtual Private Server (VPS) and make it available to a small
+set of trusted people using Mac and iOS devices from anywhere in the world.
+It solves the ``multiple copies drift apart'' problem by keeping exactly one
+database of record on the server. It treats security as the primary concern:
+the recommended design keeps the database port off the public Internet entirely
+and reaches it through an encrypted private network, while a defence-in-depth
+layer adds TLS, strong password authentication, a host firewall, and optional
+geographic (country-level) filtering. Finally it covers a tested backup and
+point-in-time-recovery strategy so the one copy you keep is never the only copy
+you have. The concrete examples build on the Docker-based PostgreSQL image and
+\texttt{pg.sh} launcher already present in this project. Throughout, green
+\textbf{Why?} boxes explain the reasoning behind each recommendation, so the
+document teaches the underlying principles rather than merely listing commands.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ===========================================================================
+\section{Goals, Assumptions, and Threat Model}
+% ===========================================================================
+
+\subsection{What you asked for}
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{One database of record.} All your devices---and your friends'
+        devices---read and write the \emph{same} database, so data never
+        diverges between machines.
+  \item \textbf{Reachable from anywhere} you and your friends happen to be,
+        on macOS and iOS.
+  \item \textbf{Restricted by geography:} deny connections originating in
+        Russia and China, or, more strictly, allow only connections from the
+        United States.
+  \item \textbf{Backed up} so that a mistake, a disk failure, or a compromised
+        server does not destroy your data.
+\end{itemize}
+
+\subsection{Assumptions}
+\begin{itemize}[leftmargin=1.4em]
+  \item You control a Linux VPS (Ubuntu/Debian in the examples) with a public
+        IPv4 address, root or \texttt{sudo} access, and Docker installed.
+  \item PostgreSQL runs from the container image defined in this project
+        (\texttt{Dockerfile}, \texttt{docker-entrypoint.sh}, \texttt{pg.sh}),
+        which installs the latest PGDG PostgreSQL and persists data in a
+        mounted volume.
+  \item The user population is small and known---you and a handful of friends.
+        This makes a private-network (VPN) approach both practical and far
+        safer than publishing the database port to the world.
+\end{itemize}
+
+\subsection{Threat model, briefly}
+A PostgreSQL port open to the entire Internet is scanned within minutes and
+subjected to continuous brute-force and vulnerability probing. The realistic
+threats are: (1) credential brute-forcing, (2) exploitation of an unpatched
+server bug, (3) traffic interception on hostile networks, and (4) data loss
+from human error or hardware failure. The design below addresses each:
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Threat} & \textbf{Primary mitigation} \\
+\midrule
+Port scanning / brute force & Do not expose 5432; require VPN membership \\
+Interception on hostile Wi-Fi & TLS in transit (VPN and/or PostgreSQL TLS) \\
+Weak/stolen credentials & SCRAM-SHA-256, per-user roles, least privilege \\
+Server exploitation & Firewall, patching, minimal surface, geo-filter \\
+Data loss & Nightly logical dumps + WAL archiving (PITR), offsite copies \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\note{The single most important decision}{%
+Prefer \textbf{Approach A (private network / VPN)} in
+Section~\ref{sec:exposure}. It keeps PostgreSQL invisible to Internet scanners,
+which eliminates the largest class of attacks outright. Publishing port 5432
+directly (Approach B) is documented for completeness and hardened as far as it
+can be, but it is inherently riskier.}
+
+% ===========================================================================
+\section{Architecture: One Database, Many Clients}
+% ===========================================================================
+
+The design is deliberately simple:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item A single PostgreSQL instance runs in a Docker container on the VPS,
+        with its data directory on a mounted, backed-up volume.
+  \item PostgreSQL listens \emph{only} on the loopback interface or on a
+        private VPN interface---never on \texttt{0.0.0.0} facing the public
+        Internet.
+  \item Clients (your Macs and iPhones/iPads, plus your friends') join a small
+        encrypted private network. To them, the server appears as a stable
+        private address (for example \texttt{10.8.0.1} or a Tailscale
+        \texttt{100.x} address) reachable from any physical location.
+  \item Because every client talks to the same server, there is exactly one
+        copy of the data---no synchronisation, no divergence.
+\end{enumerate}
+
+\note{Why not sync copies between devices}{%
+Multi-master replication and file-level ``sync'' of a database are notoriously
+error-prone and are the direct cause of the inconsistencies you described. A
+single server that everyone connects to is the correct fix. The trade-off is
+that clients need network access to the server; the VPN makes that seamless.}
+
+% ===========================================================================
+\section{Step 1 --- Harden the VPS Host}
+% ===========================================================================
+
+Before exposing any service, secure the machine itself.
+
+\subsection{Patch and set the timezone}
+\begin{lstlisting}[style=bash]
+sudo apt-get update && sudo apt-get -y upgrade
+sudo timedatectl set-timezone UTC
+\end{lstlisting}
+\why{%
+\emph{Patching first} closes known vulnerabilities before the machine starts
+accepting connections---an unpatched server can be compromised the moment it is
+reachable, so this is the cheapest, highest-value step.
+\emph{Setting the timezone to UTC} matters for a security system specifically:
+your VPS, your Mac, your iOS devices, and any offsite backup target may all sit
+in different zones, and your friends may be in others still. When every log line
+(SSH, PostgreSQL, fail2ban, backups) is stamped in one universal zone, you can
+correlate ``a failed login at 03:14'' across all of them without doing timezone
+arithmetic in your head---and without ambiguity around daylight-saving changes,
+which repeat or skip an hour and can make events appear out of order. Incident
+investigation, log shipping, and PostgreSQL's own \texttt{timestamptz} handling
+are all simpler and less error-prone when the host clock is UTC. (Clients still
+display local time; only the server's internal record-keeping is standardised.)
+See Appendix~\ref{app:utc} for a fuller discussion.}
+
+\subsection{Create an admin user and lock down SSH}
+Use SSH keys only; disable password and root login.
+\begin{lstlisting}[style=bash]
+sudo adduser deploy
+sudo usermod -aG sudo deploy
+# From your Mac, copy your public key up:
+#   ssh-copy-id deploy@YOUR_VPS_IP
+sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' \
+     /etc/ssh/sshd_config
+sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' \
+     /etc/ssh/sshd_config
+sudo systemctl restart ssh
+\end{lstlisting}
+\why{%
+\emph{A non-root admin user} means day-to-day work runs without full privileges,
+so a mistake or a hijacked session cannot instantly own the whole machine; you
+elevate deliberately with \texttt{sudo}, which also leaves an audit trail.
+\emph{Disabling password authentication} defeats the single most common attack
+on Internet-facing servers---automated password guessing. An SSH key is a
+$\sim$4096-bit secret that cannot be brute-forced in practice, whereas even a
+strong human password can eventually fall to a persistent dictionary attack.
+\emph{Disabling root login} removes the one username every attacker already
+knows to target: they would have to guess both a valid \emph{account} name and
+its key, not just a password for a fixed \texttt{root} account.}
+
+\subsection{Automatic security updates}
+\begin{lstlisting}[style=bash]
+sudo apt-get -y install unattended-upgrades
+sudo dpkg-reconfigure --priority=low unattended-upgrades
+\end{lstlisting}
+\why{%
+The window between a security fix being published and attackers weaponising it
+is often measured in hours. A personal server rarely gets patched on that
+schedule by hand, so unattended upgrades apply critical fixes automatically---
+turning ``I'll get to it eventually'' into a non-event. It scopes itself to the
+security pocket, so it patches holes without dragging in disruptive feature
+changes.}
+
+\subsection{Ban repeat offenders with fail2ban}
+\begin{lstlisting}[style=bash]
+sudo apt-get -y install fail2ban
+sudo systemctl enable --now fail2ban
+\end{lstlisting}
+\why{%
+Even with password login disabled, bots hammer the SSH port continuously,
+filling logs and wasting resources. fail2ban watches the auth logs and
+temporarily firewalls off any IP that fails repeatedly, which sharply cuts the
+noise, slows down anyone probing for weaknesses, and makes the genuine
+security-relevant log entries easier to spot. It is a cheap, self-maintaining
+tripwire in front of every exposed service.}
+
+% ===========================================================================
+\section{Step 2 --- Choose How the Database Is Reachable}
+\label{sec:exposure}
+% ===========================================================================
+
+There are two viable approaches. \textbf{Approach~A is strongly recommended};
+Approach~B is included because you may want to understand the direct-exposure
+path and its hardening.
+
+\subsection{Approach A (recommended): a private network / VPN}
+The database port is never published to the Internet. Instead, authorized
+devices join a small encrypted overlay network, and PostgreSQL listens only on
+that private interface. Two good options:
+
+\paragraph{A1 --- Tailscale (easiest, ideal for Mac/iOS).}
+Tailscale is a managed WireGuard network with first-class macOS and iOS apps.
+Installation is trivial and it traverses NAT automatically.
+\begin{lstlisting}[style=bash]
+# On the VPS:
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+# Note the server's Tailscale IP (100.x.y.z):
+tailscale ip -4
+\end{lstlisting}
+Install the Tailscale app on each Mac and iOS device, sign in to the \emph{same}
+account (or accept an invite to your ``tailnet''), and every device can reach
+the server at its \texttt{100.x} address from anywhere. Access is controlled by
+Tailscale account membership and ACLs---your friends only get in if you invite
+them.
+
+\paragraph{A2 --- Self-hosted WireGuard (full control).}
+If you prefer to own the whole stack:
+\begin{lstlisting}[style=bash]
+sudo apt-get -y install wireguard
+wg genkey | tee server.key | wg pubkey > server.pub
+# /etc/wireguard/wg0.conf on the server:
+#   [Interface]
+#   Address = 10.8.0.1/24
+#   ListenPort = 51820
+#   PrivateKey = <server.key>
+#   [Peer]                 # one block per client device
+#   PublicKey  = <client.pub>
+#   AllowedIPs = 10.8.0.2/32
+sudo systemctl enable --now wg-quick@wg0
+\end{lstlisting}
+The official WireGuard app is available on macOS and iOS; import a per-device
+config (or QR code) and the server is reachable at \texttt{10.8.0.1}.
+
+\paragraph{Bind PostgreSQL to the private interface only.}
+With either A1 or A2, expose the container port to the VPN/loopback address
+rather than to all interfaces. Edit \texttt{pg.sh}'s \texttt{docker run} so the
+\texttt{-p} publish binds to the private IP:
+\begin{lstlisting}[style=bash]
+# Tailscale example (replace with your 100.x address):
+-p 100.101.102.103:5432:5432
+# WireGuard example:
+-p 10.8.0.1:5432:5432
+\end{lstlisting}
+Now nothing on the public Internet can even see port 5432.
+\why{%
+An open port is an invitation: Internet-wide scanners find every public
+PostgreSQL port within minutes and begin probing it. By binding the published
+port to the \emph{private} VPN address, the port simply does not exist from the
+public Internet's point of view---there is nothing to scan, nothing to
+brute-force, and no exposure to a future PostgreSQL protocol bug. This is
+``reduce the attack surface to zero'' rather than ``defend a surface you left
+exposed,'' which is why it is the recommended design over merely hardening a
+public port.}
+
+\subsection{Approach B (advanced): publish 5432 directly, hardened}
+If you must expose the port to the Internet, you \emph{must} add: TLS, strong
+authentication, a host firewall restricting sources, and---per your
+request---geographic filtering. These are covered in
+Sections~\ref{sec:tls}--\ref{sec:geo}. Even then, understand that the port is
+discoverable and will be probed continuously.
+
+\subsection{Approach C (no extra software): SSH tunnel}
+A middle ground that needs nothing beyond SSH. Each client forwards a local
+port over its existing SSH connection:
+\begin{lstlisting}[style=bash]
+ssh -N -L 5432:localhost:5432 deploy@YOUR_VPS_IP
+# then connect clients to localhost:5432
+\end{lstlisting}
+This is secure and simple on macOS, but clumsy on iOS (no general-purpose SSH
+tunnelling), so it does not meet the iPhone/iPad requirement on its own. Use it
+as a fallback for Macs.
+
+% ===========================================================================
+\section{Step 3 --- The Host Firewall}
+\label{sec:firewall}
+% ===========================================================================
+
+Default-deny inbound; allow only what you need. With the recommended VPN
+approach the firewall is short.
+
+\subsection{With the VPN (Approach A)}
+\begin{lstlisting}[style=bash]
+sudo apt-get -y install ufw
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp                 # SSH
+sudo ufw allow 41641/udp              # Tailscale, or 51820/udp for WireGuard
+# NOTE: do NOT open 5432 here; it lives on the private interface only.
+sudo ufw enable
+\end{lstlisting}
+\why{%
+\emph{Default-deny} is the foundational principle of firewalling: you enumerate
+the tiny set of things that are allowed and reject everything else, rather than
+trying to list every bad thing (an impossible, ever-growing task). This means a
+service you forget about, or one that starts listening by accident, is blocked
+by default instead of silently exposed. You only open port 22 (so you can
+administer the box) and the single VPN port (so devices can join the private
+network); the database itself needs no public rule at all because it lives
+behind the VPN.}
+
+\note{Docker and the firewall}{%
+Docker manipulates \texttt{iptables} directly and can bypass UFW's
+\texttt{INPUT} rules for published ports. This is exactly why, in Approach~A,
+you bind the container's published port to the private VPN/loopback IP
+(\texttt{-p 10.8.0.1:5432:5432}) instead of \texttt{-p 5432:5432}. Binding to a
+specific address is what keeps the port private, regardless of UFW.}
+
+\subsection{Without the VPN (Approach B)}
+Restrict source addresses as tightly as you can. If your friends have stable
+IPs, allow just those. Otherwise combine with the geographic filter
+(Section~\ref{sec:geo}).
+\begin{lstlisting}[style=bash]
+sudo ufw allow 22/tcp
+sudo ufw allow from 203.0.113.10 to any port 5432 proto tcp   # a known friend
+sudo ufw enable
+\end{lstlisting}
+
+% ===========================================================================
+\section{Step 4 --- TLS and Strong Authentication in PostgreSQL}
+\label{sec:tls}
+% ===========================================================================
+
+Even inside a VPN, enable TLS and SCRAM so credentials and data are never sent
+in clear text and passwords are never stored recoverably.
+
+\subsection{Replace the trust-everything dev config}
+The project's \texttt{docker-entrypoint.sh} currently initialises the cluster
+with \texttt{--auth=trust} and appends \texttt{host all all 0.0.0.0/0 trust} to
+\texttt{pg\_hba.conf}. \textbf{That is correct for a laptop-local container but
+unacceptable once the server is reachable by anyone.} For the VPS, use
+SCRAM-SHA-256 and restrict source ranges.
+
+A production-appropriate \texttt{pg\_hba.conf} tail (VPN subnet example):
+\begin{lstlisting}[style=plain]
+# TYPE  DATABASE  USER  ADDRESS         METHOD
+local   all       all                   scram-sha-256
+host    all       all   127.0.0.1/32    scram-sha-256
+host    all       all   10.8.0.0/24     scram-sha-256   # WireGuard subnet
+hostssl all       all   100.64.0.0/10   scram-sha-256   # Tailscale range
+\end{lstlisting}
+
+And in \texttt{postgresql.conf}:
+\begin{lstlisting}[style=plain]
+listen_addresses = 'localhost,10.8.0.1'   # loopback + VPN only
+password_encryption = scram-sha-256
+ssl = on
+ssl_cert_file = '/var/lib/postgresql/data/server.crt'
+ssl_key_file  = '/var/lib/postgresql/data/server.key'
+\end{lstlisting}
+\why{%
+\emph{SCRAM-SHA-256} changes how passwords are handled in two ways that both
+matter. The password is never sent across the wire---client and server prove
+knowledge of it through a challenge-response, so even someone who captures the
+traffic learns nothing reusable. And on disk the server stores only a salted
+hash, so a stolen data directory does not hand over usable passwords. The older
+\texttt{md5} and \texttt{trust} methods fail one or both of these tests
+(\texttt{trust} asks for no proof at all). \emph{TLS} encrypts the entire
+session, so queries, results, and the SCRAM handshake cannot be read or tampered
+with in flight---defence in depth that still protects you if the VPN is ever
+misconfigured or bypassed. \emph{Restricting \texttt{listen\_addresses} and the
+\texttt{pg\_hba.conf} source ranges} enforces the same ``only reachable from the
+private network'' rule inside PostgreSQL itself, so the database refuses
+unexpected sources even if a firewall rule is wrong: two independent layers must
+both fail before a stranger can connect.}
+
+\subsection{Generate a TLS certificate}
+For a personal deployment a self-signed certificate is acceptable (clients use
+\texttt{sslmode=require}); for verified hostnames use Let's Encrypt.
+\begin{lstlisting}[style=bash]
+# Self-signed, inside the data dir (owned by the postgres user):
+openssl req -new -x509 -days 3650 -nodes -text \
+  -out server.crt -keyout server.key \
+  -subj "/CN=db.example.com"
+chmod 600 server.key
+\end{lstlisting}
+\why{%
+The certificate is what makes encryption possible and, optionally, proves the
+server's identity. A \emph{self-signed} cert with \texttt{sslmode=require} gets
+you the encryption (good enough when you already trust the VPN path and control
+both ends). A \emph{CA-signed} cert with \texttt{verify-full} additionally lets
+the client confirm it is really talking to your server and not an impostor,
+which defeats man-in-the-middle attacks---worth it if you ever expose the port
+more widely. \texttt{chmod 600} on the key is essential: a private key readable
+by other accounts is no longer private, so it must be locked to the postgres
+user alone.}
+
+\subsection{Create least-privilege roles, not superusers}
+Give each person their own login role; grant only what they need.
+\begin{lstlisting}[style=plain]
+-- as the postgres superuser (psql):
+CREATE ROLE alice LOGIN PASSWORD 'use-a-long-random-passphrase';
+CREATE DATABASE appdb OWNER alice;
+-- a friend with read/write but not ownership:
+CREATE ROLE bob LOGIN PASSWORD 'another-long-random-passphrase';
+GRANT CONNECT ON DATABASE appdb TO bob;
+\c appdb
+GRANT USAGE ON SCHEMA public TO bob;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bob;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bob;
+\end{lstlisting}
+\why{%
+\emph{One role per person} means each login is independently auditable and
+independently revocable: you can see who did what, and you can cut off one
+friend by dropping their role without disturbing anyone else or rotating a
+shared password. \emph{Least privilege}---granting only the specific rights each
+person needs, and never handing out the \texttt{postgres} superuser---limits the
+damage from a mistake, a compromised device, or a malicious insider: a stolen
+read/write account cannot drop tables, alter other users, read the whole
+cluster, or execute code on the server. It is the difference between a break-in
+costing you one table's worth of edits versus the entire system.}
+
+\note{Adapting the entrypoint for the VPS}{%
+Keep the current dev entrypoint for your laptop, but on the VPS run a variant
+that (a) initialises with \texttt{--auth-host=scram-sha-256}, (b) writes the
+restricted \texttt{pg\_hba.conf} above, and (c) enables \texttt{ssl=on}. Because
+the data directory is a persistent volume, you can also make these changes once,
+by hand, on the running cluster and then \texttt{SELECT pg\_reload\_conf();}}
+
+% ===========================================================================
+\section{Step 5 --- Geographic (Country-Level) Access Control}
+\label{sec:geo}
+% ===========================================================================
+
+You asked to block Russia and China, or to allow only the United States. This
+is enforced at the network layer using an IP-to-country database. It is a useful
+\emph{coarse} filter, not a precise identity control.
+
+\note{Important limitations of geo-filtering}{%
+IP geolocation is approximate and easily bypassed with a VPN or proxy; it may
+also wrongly block a traveling friend or a mobile carrier that routes through
+another country. Treat it as noise reduction on top of real controls
+(VPN membership, SCRAM auth), \emph{never} as your only defence. If you take the
+recommended VPN approach, geo-filtering is largely redundant---an attacker
+cannot even reach the port---but you can still apply it to SSH/VPN entry points.}
+
+\subsection{Option 1: nftables with a GeoIP set}
+Debian/Ubuntu ship \texttt{xtables-addons} and helper scripts that build ipsets
+from a country database (e.g.\ DB-IP or MaxMind GeoLite2, free with
+registration).
+\begin{lstlisting}[style=bash]
+sudo apt-get -y install xtables-addons-common libtext-csv-xs-perl unzip curl
+# Download and build the country DB into /usr/share/xt_geoip:
+sudo /usr/lib/xtables-addons/xt_geoip_dl
+sudo /usr/lib/xtables-addons/xt_geoip_build -D /usr/share/xt_geoip \
+     /usr/share/xt_geoip/*.csv
+\end{lstlisting}
+
+\paragraph{Allow-only-US (strictest).} Drop everything to the guarded port
+unless the source country is US:
+\begin{lstlisting}[style=bash]
+# iptables form, applied to the VPN/SSH entry port (example 41641/udp):
+sudo iptables -A INPUT -p udp --dport 41641 -m geoip ! --src-cc US -j DROP
+# or, for a directly-exposed 5432:
+sudo iptables -A INPUT -p tcp --dport 5432 -m geoip ! --src-cc US -j DROP
+\end{lstlisting}
+
+\paragraph{Block-RU-and-CN (looser).}
+\begin{lstlisting}[style=bash]
+sudo iptables -A INPUT -p tcp --dport 5432 -m geoip --src-cc RU,CN -j DROP
+\end{lstlisting}
+Persist the rules with \texttt{iptables-persistent} (\texttt{netfilter-persistent
+save}) so they survive reboots, and refresh the GeoIP database monthly via cron.
+\why{%
+The \emph{allow-only-US} form is an allow-list and the \emph{block-RU-and-CN}
+form is a block-list, and the difference is the same default-deny principle as
+the firewall. An allow-list denies the entire world except the places you name,
+so a threat from a country you never thought about is blocked automatically---at
+the cost of locking out a friend who travels abroad. A block-list only stops the
+specific countries you enumerated and lets everywhere else through, so it is more
+convenient but weaker. Choose the allow-list when your users really are all in
+one country; choose the block-list when you need broad reach but want to shed the
+highest-volume attack sources.}
+
+\subsection{Option 2: a firewall in front (recommended if exposing directly)}
+If you place the VPS behind a provider firewall or a service such as Cloudflare,
+you can often apply country rules there without maintaining GeoIP data yourself.
+Many VPS providers (e.g.\ their cloud firewall product) support source-country
+rules in a web console---simpler and reboot-safe.
+
+% ===========================================================================
+\section{Step 6 --- Client Setup on macOS and iOS}
+% ===========================================================================
+
+\subsection{Connectivity}
+Install the VPN client (Tailscale or WireGuard) on every device and confirm each
+can reach the server's private address. Test from a Mac:
+\begin{lstlisting}[style=bash]
+psql "host=10.8.0.1 port=5432 dbname=appdb user=alice sslmode=require"
+\end{lstlisting}
+
+\subsection{macOS GUI clients}
+Any standard client works: \textbf{Postico}, \textbf{TablePlus}, \textbf{DBeaver},
+or \texttt{psql} from Homebrew (\texttt{brew install libpq}). Configure host =
+the private address, SSL mode = \texttt{require} (or \texttt{verify-full} if you
+use a CA-signed cert), and the per-user role.
+
+\subsection{iOS clients}
+\textbf{TablePlus} has a native iOS app; several other Postgres clients exist on
+the App Store. With the Tailscale/WireGuard app active, point the client at the
+same private host and port. Because the connection rides the VPN, it is
+encrypted end to end even on untrusted cellular or café Wi-Fi.
+
+\note{A single connection string to share}{%
+Give each friend their own role and a connection URI, e.g.\
+\texttt{postgres://bob:PASS@10.8.0.1:5432/appdb?sslmode=require}. They paste it
+into TablePlus once. Rotate a password by \texttt{ALTER ROLE bob PASSWORD ...}
+without touching anyone else.}
+
+% ===========================================================================
+\section{Step 7 --- Backups and Point-in-Time Recovery}
+% ===========================================================================
+
+Keeping one authoritative copy solves consistency; backups solve
+\emph{durability}. Use two complementary layers.
+
+\subsection{Layer 1: nightly logical dumps (simple, portable)}
+\texttt{pg\_dump}/\texttt{pg\_dumpall} produce restorable snapshots that survive
+version upgrades and are easy to inspect.
+\begin{lstlisting}[style=bash]
+#!/bin/bash
+# /usr/local/bin/pg-backup.sh  --- run nightly via cron
+set -euo pipefail
+STAMP=$(date +%F_%H%M)
+OUT=/var/backups/pg
+mkdir -p "$OUT"
+# Dump every database + globals (roles) through the running container:
+docker exec pg pg_dumpall -U postgres --globals-only \
+  | gzip > "$OUT/globals_$STAMP.sql.gz"
+docker exec pg pg_dump -U postgres -Fc appdb \
+  > "$OUT/appdb_$STAMP.dump"
+# Keep 30 days locally:
+find "$OUT" -type f -mtime +30 -delete
+\end{lstlisting}
+\begin{lstlisting}[style=bash]
+# crontab -e  (as root):
+15 3 * * *  /usr/local/bin/pg-backup.sh >> /var/log/pg-backup.log 2>&1
+\end{lstlisting}
+\why{%
+A \emph{logical} dump captures the data as SQL/archive content rather than raw
+files, so it is portable across PostgreSQL versions and even hardware---exactly
+what you want when restoring onto a rebuilt or upgraded server. Dumping the
+\emph{globals} separately preserves your roles and passwords, which live outside
+any single database and would otherwise be lost. \emph{Compression} keeps the
+nightly files small enough to ship offsite cheaply, and the 30-day
+\emph{retention prune} stops backups from silently filling the disk (a full disk
+would itself take the database down). Running it from \emph{cron} makes it
+happen every night whether or not you remember---the only backups that save you
+are the ones that ran.}
+
+\subsection{Layer 2: WAL archiving for point-in-time recovery}
+Logical dumps lose everything written since the last dump. Continuous archiving
+of the Write-Ahead Log lets you restore to any moment. In
+\texttt{postgresql.conf}:
+\begin{lstlisting}[style=plain]
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /var/lib/postgresql/wal_archive/%f && \
+                   cp %p /var/lib/postgresql/wal_archive/%f'
+\end{lstlisting}
+For a managed, deduplicating, encrypted solution consider \textbf{pgBackRest} or
+\textbf{WAL-G}, both of which push base backups and WAL straight to object
+storage and support one-command PITR restores.
+\why{%
+A nightly dump means that if disaster strikes at 22:00 you lose up to a full
+day's work back to the 03:15 dump. The Write-Ahead Log is the running journal of
+every change PostgreSQL makes; by archiving it continuously you can replay from
+the last base backup up to any chosen second---for example, to the instant
+\emph{before} a bad \texttt{DELETE}. This shrinks the worst-case data loss from
+``a whole day'' to ``a few seconds,'' and it is the only way to undo a specific
+mistake without discarding everything that happened afterwards.}
+
+\subsection{Get the backups off the server (offsite)}
+A backup on the same disk as the database is not a backup. Copy nightly.
+\begin{lstlisting}[style=bash]
+# Encrypted push to S3-compatible object storage (Backblaze B2, S3, Wasabi):
+sudo apt-get -y install restic
+export RESTIC_REPOSITORY=s3:s3.us-west-000.backblazeb2.com/my-pg-backups
+export RESTIC_PASSWORD='a-long-repo-passphrase'
+restic backup /var/backups/pg
+restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
+\end{lstlisting}
+Restic encrypts client-side, so the cloud provider never sees your data.
+\why{%
+The failures that destroy a database---a dead disk, a wiped VPS, ransomware, a
+provider account closure, or an attacker who deletes your files to cover their
+tracks---tend to take the local backups with them, because they sit on the same
+machine. An \emph{offsite} copy on independent infrastructure survives all of
+those. \emph{Client-side encryption} means you can safely use cheap third-party
+storage without trusting the provider with your data: they hold only ciphertext.
+The tiered \emph{retention} keeps enough history to recover from a problem you
+did not notice for weeks, while still expiring old copies so cost stays bounded.
+This is the classic 3-2-1 rule: multiple copies, more than one medium, at least
+one off-site.}
+
+\subsection{Test your restores}
+An untested backup is a hope, not a plan. Monthly, restore into a throwaway
+container and run a sanity query.
+\begin{lstlisting}[style=bash]
+docker run -d --name pg-restore-test evansjr/pg
+cat globals_LATEST.sql.gz | gunzip | docker exec -i pg-restore-test \
+  psql -U postgres
+docker exec -i pg-restore-test pg_restore -U postgres -d postgres \
+  --create < appdb_LATEST.dump
+docker exec pg-restore-test psql -U postgres -d appdb \
+  -c "SELECT count(*) FROM some_table;"
+docker rm -f pg-restore-test
+\end{lstlisting}
+
+% ===========================================================================
+\section{Step 8 --- Operations and Monitoring}
+% ===========================================================================
+
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Patch regularly.} Rebuild the container image monthly
+        (\texttt{./pg.sh build}) to pull PostgreSQL and OS security fixes; test,
+        then recreate the container. Data persists in the mounted volume.
+  \item \textbf{Watch the logs.} \texttt{docker logs pg} and
+        \texttt{/var/log/auth.log}; alert on repeated authentication failures.
+  \item \textbf{Limit blast radius.} No application should log in as
+        \texttt{postgres}. Use per-purpose roles; keep the superuser for admin.
+  \item \textbf{Connection limits.} Set a sane \texttt{max\_connections} and,
+        if you add more clients, put PgBouncer in front.
+  \item \textbf{Time-box access.} Remove a friend's role
+        (\texttt{DROP ROLE}) or Tailscale membership the moment they no longer
+        need it.
+\end{itemize}
+
+% ===========================================================================
+\section{Recommended Configuration Summary}
+% ===========================================================================
+
+\begin{center}
+\begin{longtable}{@{}p{0.34\linewidth}p{0.60\linewidth}@{}}
+\toprule
+\textbf{Concern} & \textbf{Recommended choice} \\
+\midrule
+\endhead
+Reachability & Tailscale (WireGuard) private network; no public 5432 \\
+Listen address & \texttt{localhost} + VPN IP only \\
+Authentication & \texttt{scram-sha-256}, one role per person, least privilege \\
+Encryption in transit & VPN tunnel \emph{and} PostgreSQL \texttt{ssl=on} \\
+Host firewall & UFW default-deny; allow 22 + VPN port only \\
+Geo-filter & Optional; apply at VPN/SSH entry or provider firewall \\
+Backups (short-term) & Nightly \texttt{pg\_dump}, 30-day local retention \\
+Backups (durability) & WAL archiving / pgBackRest for PITR \\
+Backups (offsite) & Encrypted \texttt{restic} to object storage \\
+Restore testing & Monthly restore into a scratch container \\
+Patching & Monthly image rebuild + host \texttt{unattended-upgrades} \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\note{Bottom line}{%
+Keep one database on the VPS, reach it through Tailscale/WireGuard from all your
+Apple devices, layer SCRAM authentication and TLS on top, and back it up nightly
+with WAL archiving to encrypted offsite storage. Geo-filtering is a reasonable
+extra, but the VPN is what actually keeps you safe: an attacker in Moscow or
+Shanghai---or anywhere else---cannot attack a port they cannot see.}
+
+% ===========================================================================
+\appendix
+\section{Why Set the Server Timezone to UTC?}
+\label{app:utc}
+% ===========================================================================
+
+Section~3 recommends setting the VPS clock to UTC as part of host hardening.
+Because the reasoning is easy to overlook, this appendix explains it in full.
+The short version: we set the server's clock to UTC for one main reason---%
+\textbf{log correlation across machines in different timezones.}
+
+\subsection{The core problem}
+This setup spans many locations---the VPS, your Macs, your iPhones and iPads,
+your friends' devices, and an offsite backup target---and they may all sit in
+different timezones. When something goes wrong (a break-in attempt, a failed
+backup, a suspicious query), you need to line up events from several different
+logs:
+
+\begin{itemize}[leftmargin=1.4em]
+  \item the SSH authentication log on the server;
+  \item fail2ban's ban records;
+  \item PostgreSQL's own query and connection log;
+  \item the backup job's log;
+  \item and possibly a client-side error on one of the devices.
+\end{itemize}
+
+If each of those is stamped in a different local timezone, reconstructing
+``what happened, in what order'' turns into error-prone timezone arithmetic done
+in your head---usually under pressure, during an actual incident. When
+everything is UTC, ``failed login at 03:14'' means the \emph{same instant}
+everywhere, and the timeline simply lines up.
+
+\subsection{The daylight-saving trap}
+This is the subtler reason. Timezones with daylight-saving time (DST) jump
+forward or back once or twice a year. On the ``fall back'' night, the local
+clock \emph{repeats} an hour---01:30 happens twice. A log entry timestamped
+``01:30 local'' is therefore ambiguous, and worse, events can appear
+\emph{out of order}: a later event can show an earlier-looking time. UTC has no
+DST, so it never repeats or skips an hour. Every timestamp is unambiguous and
+monotonically increasing.
+
+\subsection{Other benefits}
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Cleaner PostgreSQL time handling.} PostgreSQL's
+        \texttt{timestamptz} logic is simpler when the server clock is UTC---you
+        store and reason in one reference and convert to local only for display.
+  \item \textbf{Painless log shipping.} Sending logs to any central or offsite
+        system ``just works'' without a normalization step.
+  \item \textbf{Convention.} UTC is the near-universal standard for servers, so
+        any tool---or any person you hand the logs to---already expects it.
+\end{itemize}
+
+\subsection{What it does \emph{not} change}
+Your Macs and iOS devices still show you local time in their own interfaces.
+This setting only standardizes the server's internal record-keeping. You lose
+nothing on the client side; you gain a sane, unambiguous audit trail on the side
+where security actually matters.
+
+\note{In short}{%
+UTC on the server makes your logs trustworthy and comparable, which is exactly
+what you need when you are trying to figure out whether---and how---someone
+touched your database.}
+
+\end{document}
